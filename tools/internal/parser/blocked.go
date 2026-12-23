@@ -33,8 +33,8 @@ var unfilteredResolvers = []dnsResolver{
 // securityResolvers block domains that they consider malicious, but not
 // other categories such as ads.
 //
-// Resolvers must also block NS and SOA queries to be useful here. Cisco
-// OpenDNS, for example, only blocks queries for addresses.
+// Resolvers must also block NS queries to be useful here. Cisco OpenDNS,
+// for example, only blocks queries for addresses.
 var securityResolvers = []dnsResolver{
 	{"Quad9", "https://dns.quad9.net/dns-query"},
 	{"ControlD", "https://freedns.controld.com/p1"},
@@ -74,9 +74,9 @@ func FindBlockedDomains(ctx context.Context, l *List) []BlockedDomain {
 	return findBlockedDomains(ctx, changedRegistrableDomains(l), queryDNS)
 }
 
-// dnsQueryFunc reports whether resolver returns a record of type typ
-// for name. It returns an error if the resolver gives no usable answer.
-type dnsQueryFunc func(ctx context.Context, resolver dnsResolver, name string, typ dnsmessage.Type) (bool, error)
+// dnsQueryFunc reports whether resolver returns an NS record for name.
+// It returns an error if the resolver gives no usable answer.
+type dnsQueryFunc func(ctx context.Context, resolver dnsResolver, name string) (bool, error)
 
 func findBlockedDomains(ctx context.Context, doms []domain.Name, query dnsQueryFunc) []BlockedDomain {
 	// Every resolver gets at most this many queries at a time.
@@ -103,8 +103,7 @@ func findBlockedDomains(ctx context.Context, doms []domain.Name, query dnsQueryF
 // blockingResolvers returns the names of the securityResolvers that
 // block name.
 func blockingResolvers(ctx context.Context, name string, query dnsQueryFunc) []string {
-	typ, ok := resolvableType(ctx, name, query)
-	if !ok {
+	if !resolves(ctx, name, query) {
 		log.Printf("Skipping security DNS resolvers for %s: couldn't resolve domain", name)
 		return nil
 	}
@@ -115,7 +114,7 @@ func blockingResolvers(ctx context.Context, name string, query dnsQueryFunc) []s
 	for i, resolver := range securityResolvers {
 		group.Run(func() {
 			var err error
-			blocked[i], err = isBlocked(ctx, resolver, name, typ, query)
+			blocked[i], err = isBlocked(ctx, resolver, name, query)
 			if err != nil {
 				log.Printf("Skipping %s for %s: %v", resolver.Name, name, err)
 			}
@@ -132,34 +131,31 @@ func blockingResolvers(ctx context.Context, name string, query dnsQueryFunc) []s
 	return ret
 }
 
-// resolvableType returns a record type that name has according to the
-// unfilteredResolvers: NS, or SOA for domains that lack NS records. ok
-// is false if name has neither.
-func resolvableType(ctx context.Context, name string, query dnsQueryFunc) (typ dnsmessage.Type, ok bool) {
+// resolves reports whether name has NS records according to any of the
+// unfilteredResolvers.
+func resolves(ctx context.Context, name string, query dnsQueryFunc) bool {
 	const attempts = 3
 	for range attempts {
-		for _, typ := range []dnsmessage.Type{dnsmessage.TypeNS, dnsmessage.TypeSOA} {
-			for _, resolver := range unfilteredResolvers {
-				if found, err := query(ctx, resolver, name, typ); err == nil && found {
-					return typ, true
-				}
+		for _, resolver := range unfilteredResolvers {
+			if found, err := query(ctx, resolver, name); err == nil && found {
+				return true
 			}
 		}
 	}
-	return 0, false
+	return false
 }
 
 // isBlocked reports whether resolver blocks name, which is known to
-// have a record of type typ.
-func isBlocked(ctx context.Context, resolver dnsResolver, name string, typ dnsmessage.Type, query dnsQueryFunc) (bool, error) {
+// have NS records.
+func isBlocked(ctx context.Context, resolver dnsResolver, name string, query dnsQueryFunc) (bool, error) {
 	// Ask twice, to rule out a temporary failure.
 	for range 2 {
-		if found, err := query(ctx, resolver, name, typ); err != nil || found {
+		if found, err := query(ctx, resolver, name); err != nil || found {
 			return false, err
 		}
 	}
 	// The resolver may refuse to answer us at all.
-	found, err := query(ctx, resolver, controlDomain, dnsmessage.TypeNS)
+	found, err := query(ctx, resolver, controlDomain)
 	if err == nil && !found {
 		err = errors.New("resolver doesn't resolve " + controlDomain)
 	}
@@ -167,7 +163,7 @@ func isBlocked(ctx context.Context, resolver dnsResolver, name string, typ dnsme
 }
 
 // queryDNS is a dnsQueryFunc that uses DNS over HTTPS (RFC 8484).
-func queryDNS(ctx context.Context, resolver dnsResolver, name string, typ dnsmessage.Type) (bool, error) {
+func queryDNS(ctx context.Context, resolver dnsResolver, name string) (bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
@@ -177,7 +173,7 @@ func queryDNS(ctx context.Context, resolver dnsResolver, name string, typ dnsmes
 	}
 	msg := dnsmessage.Message{
 		Header:    dnsmessage.Header{RecursionDesired: true},
-		Questions: []dnsmessage.Question{{Name: qname, Type: typ, Class: dnsmessage.ClassINET}},
+		Questions: []dnsmessage.Question{{Name: qname, Type: dnsmessage.TypeNS, Class: dnsmessage.ClassINET}},
 	}
 	body, err := msg.Pack()
 	if err != nil {
@@ -205,8 +201,8 @@ func queryDNS(ctx context.Context, resolver dnsResolver, name string, typ dnsmes
 	return parseDNSResponse(body)
 }
 
-// parseDNSResponse reports whether a response to an NS or SOA query
-// contains such a record. It returns an error for responses that say
+// parseDNSResponse reports whether a response to an NS query contains
+// such a record. It returns an error for responses that say
 // nothing about the queried domain, such as a server failure.
 //
 // Resolvers block domains in different ways: with an NXDOMAIN or
@@ -224,13 +220,11 @@ func parseDNSResponse(body []byte) (bool, error) {
 		return false, fmt.Errorf("unexpected DNS status %v", msg.RCode)
 	}
 	return slices.ContainsFunc(msg.Answers, func(answer dnsmessage.Resource) bool {
-		switch record := answer.Body.(type) {
-		case *dnsmessage.NSResource:
-			_, err := netip.ParseAddr(strings.TrimSuffix(record.NS.String(), "."))
-			return err != nil
-		case *dnsmessage.SOAResource:
-			return true
+		record, ok := answer.Body.(*dnsmessage.NSResource)
+		if !ok {
+			return false
 		}
-		return false
+		_, err := netip.ParseAddr(strings.TrimSuffix(record.NS.String(), "."))
+		return err != nil
 	}), nil
 }

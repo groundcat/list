@@ -21,7 +21,7 @@ func TestFindBlockedDomains(t *testing.T) {
 
 	tests := []struct {
 		name string
-		// answers are keyed by "<resolver> <domain> <type>", where
+		// answers are keyed by "<resolver> <domain>", where
 		// the resolver is "unfiltered" for all unfilteredResolvers.
 		answers map[string]answers
 		want    []string
@@ -32,16 +32,16 @@ func TestFindBlockedDomains(t *testing.T) {
 		{
 			name: "blocked",
 			answers: map[string]answers{
-				"Quad9 foo.com TypeNS":   {none},
-				"CERT-EE foo.com TypeNS": {none},
+				"Quad9 foo.com":   {none},
+				"CERT-EE foo.com": {none},
 			},
 			want: []string{"domain foo.com is blocked by security DNS resolvers: Quad9, CERT-EE"},
 		},
 		{
 			name: "multiple_domains",
 			answers: map[string]answers{
-				"Quad9 foo.com TypeNS":   {none},
-				"CERT-EE bar.com TypeNS": {none},
+				"Quad9 foo.com":   {none},
+				"CERT-EE bar.com": {none},
 			},
 			want: []string{
 				"domain foo.com is blocked by security DNS resolvers: Quad9",
@@ -51,45 +51,34 @@ func TestFindBlockedDomains(t *testing.T) {
 		{
 			name: "resolver_fails",
 			answers: map[string]answers{
-				"Quad9 foo.com TypeNS": {failure},
+				"Quad9 foo.com": {failure},
 			},
 		},
 		{
 			name: "block_not_confirmed",
 			answers: map[string]answers{
-				"Quad9 foo.com TypeNS": {none, found},
+				"Quad9 foo.com": {none, found},
 			},
 		},
 		{
 			name: "resolver_refuses_everything",
 			answers: map[string]answers{
-				"Quad9 foo.com TypeNS":     {none},
-				"Quad9 example.com TypeNS": {none},
+				"Quad9 foo.com":     {none},
+				"Quad9 example.com": {none},
 			},
 		},
 		{
 			name: "domain_does_not_resolve",
 			answers: map[string]answers{
-				"unfiltered foo.com TypeNS":  {none},
-				"unfiltered foo.com TypeSOA": {none},
-				"Quad9 foo.com TypeNS":       {none},
-				"Quad9 foo.com TypeSOA":      {none},
+				"unfiltered foo.com": {none},
+				"Quad9 foo.com":      {none},
 			},
 		},
 		{
 			name: "unfiltered_resolvers_recover",
 			answers: map[string]answers{
-				"unfiltered foo.com TypeNS":  {failure, failure, failure, found},
-				"unfiltered foo.com TypeSOA": {failure},
-				"Quad9 foo.com TypeNS":       {none},
-			},
-			want: []string{"domain foo.com is blocked by security DNS resolvers: Quad9"},
-		},
-		{
-			name: "only_soa",
-			answers: map[string]answers{
-				"unfiltered foo.com TypeNS": {none},
-				"Quad9 foo.com TypeSOA":     {none},
+				"unfiltered foo.com": {failure, failure, failure, found},
+				"Quad9 foo.com":      {none},
 			},
 			want: []string{"domain foo.com is blocked by security DNS resolvers: Quad9"},
 		},
@@ -98,14 +87,14 @@ func TestFindBlockedDomains(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var mu sync.Mutex
-			query := func(_ context.Context, resolver dnsResolver, name string, typ dnsmessage.Type) (bool, error) {
+			query := func(_ context.Context, resolver dnsResolver, name string) (bool, error) {
 				mu.Lock()
 				defer mu.Unlock()
 				key := resolver.Name
 				if slices.Contains(unfilteredResolvers, resolver) {
 					key = "unfiltered"
 				}
-				key += " " + name + " " + typ.String()
+				key += " " + name
 				queue := tc.answers[key]
 				if len(queue) == 0 {
 					return true, nil
@@ -138,7 +127,6 @@ func TestQueryDNS(t *testing.T) {
 		}}
 	}
 	ns := record(&dnsmessage.NSResource{NS: dnsmessage.MustNewName("ns1.foo.com.")})
-	soa := record(&dnsmessage.SOAResource{NS: name, MBox: name})
 
 	tests := []struct {
 		name       string
@@ -148,9 +136,7 @@ func TestQueryDNS(t *testing.T) {
 		wantErr    bool
 	}{
 		{name: "ns", response: dnsmessage.Message{Answers: ns}, want: true},
-		{name: "soa", response: dnsmessage.Message{Answers: soa}, want: true},
 		{name: "no_records", response: dnsmessage.Message{}},
-		{name: "soa_of_parent", response: dnsmessage.Message{Authorities: soa}},
 		{name: "nxdomain", response: dnsmessage.Message{Header: dnsmessage.Header{RCode: dnsmessage.RCodeNameError}}},
 		{name: "refused", response: dnsmessage.Message{Header: dnsmessage.Header{RCode: dnsmessage.RCodeRefused}}},
 		{name: "landing_page", response: dnsmessage.Message{Answers: record(&dnsmessage.CNAMEResource{CNAME: name})}},
@@ -174,7 +160,7 @@ func TestQueryDNS(t *testing.T) {
 			}))
 			defer server.Close()
 
-			got, err := queryDNS(context.Background(), dnsResolver{"Test", server.URL}, "foo.com", dnsmessage.TypeNS)
+			got, err := queryDNS(context.Background(), dnsResolver{"Test", server.URL}, "foo.com")
 			if got != tc.want || (err != nil) != tc.wantErr {
 				t.Errorf("queryDNS() = %v, %v, want %v, error: %v", got, err, tc.want, tc.wantErr)
 			}
