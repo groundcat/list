@@ -242,6 +242,7 @@ func runCheckPR(env *command.Env, prStr string) error {
 	after.SetBaseVersion(before, true)
 	errs = append(errs, after.Clean()...)
 	errs = append(errs, parser.ValidateOffline(after)...)
+	var blockedDomains []parser.BlockedDomain
 	if checkPRArgs.Online {
 		var prHistory *githistory.History
 		if checkPRArgs.Clone != "" {
@@ -256,7 +257,8 @@ func runCheckPR(env *command.Env, prStr string) error {
 		onlineErrs := parser.ValidateOnline(ctx, after, &client, prHistory, pr)
 		expiryErrs, expiryConfirmed := parser.ValidateDomainExpiry(ctx, after)
 		onlineErrs = append(onlineErrs, expiryErrs...)
-		if err := exportCheckResultsToGHA(onlineErrs, expiryConfirmed); err != nil {
+		blockedDomains = parser.FindBlockedDomains(ctx, after)
+		if err := exportCheckResultsToGHA(onlineErrs, expiryConfirmed, len(blockedDomains) > 0); err != nil {
 			return err
 		}
 		errs = append(errs, onlineErrs...)
@@ -285,6 +287,14 @@ func runCheckPR(env *command.Env, prStr string) error {
 	}
 	io.WriteString(env, "\n")
 
+	if len(blockedDomains) > 0 {
+		fmt.Fprintln(env, "This change may deserve a security review, which doesn't affect the result of the validation:")
+		for _, blocked := range blockedDomains {
+			fmt.Fprintf(env, "  %s\n", blocked)
+		}
+		io.WriteString(env, "\n")
+	}
+
 	if len(errs) > 0 {
 		for _, err := range errs {
 			fmt.Fprintln(env, err)
@@ -308,9 +318,10 @@ func runCheckPR(env *command.Env, prStr string) error {
 // domain_expiry outputs of the current step. Each is "fail" if errs
 // contains a failure of that check, and "pass" otherwise, except that
 // domain_expiry is "unknown" if there is no failure but
-// expiryConfirmed is false. It does nothing when not running in GitHub
+// expiryConfirmed is false. The security_review output is "true" or
+// "false", according to securityReview. It does nothing when not running in GitHub
 // Actions.
-func exportCheckResultsToGHA(errs []error, expiryConfirmed bool) error {
+func exportCheckResultsToGHA(errs []error, expiryConfirmed, securityReview bool) error {
 	path := os.Getenv("GITHUB_OUTPUT")
 	if path == "" {
 		return nil
@@ -333,7 +344,7 @@ func exportCheckResultsToGHA(errs []error, expiryConfirmed bool) error {
 
 	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644)
 	if err == nil {
-		_, err = fmt.Fprintf(f, "security_txt=%s\ndns_validation=%s\ndomain_expiry=%s\n", securityTxt, dnsValidation, domainExpiry)
+		_, err = fmt.Fprintf(f, "security_txt=%s\ndns_validation=%s\ndomain_expiry=%s\nsecurity_review=%t\n", securityTxt, dnsValidation, domainExpiry, securityReview)
 		err = errors.Join(err, f.Close())
 	}
 	if err != nil {

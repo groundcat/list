@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -14,8 +15,10 @@ func TestExportCheckResultsToGHA(t *testing.T) {
 		name string
 		errs []error
 		// expiryUnknown is whether an expiration date was not found.
-		expiryUnknown bool
-		want          string
+		expiryUnknown  bool
+		securityReview bool
+		// want excludes security_review, which mirrors securityReview.
+		want string
 	}{
 		{
 			name: "no_errors",
@@ -64,6 +67,11 @@ func TestExportCheckResultsToGHA(t *testing.T) {
 			want:          "security_txt=pass\ndns_validation=pass\ndomain_expiry=unknown\n",
 		},
 		{
+			name:           "security_review",
+			securityReview: true,
+			want:           "security_txt=pass\ndns_validation=pass\ndomain_expiry=pass\n",
+		},
+		{
 			name: "txt_check_failure",
 			errs: []error{parser.ErrTXTCheckFailure{}},
 			want: "security_txt=pass\ndns_validation=fail\ndomain_expiry=pass\n",
@@ -86,7 +94,7 @@ func TestExportCheckResultsToGHA(t *testing.T) {
 			}
 			t.Setenv("GITHUB_OUTPUT", path)
 
-			if err := exportCheckResultsToGHA(tc.errs, !tc.expiryUnknown); err != nil {
+			if err := exportCheckResultsToGHA(tc.errs, !tc.expiryUnknown, tc.securityReview); err != nil {
 				t.Fatalf("exportCheckResultsToGHA() = %v, want no error", err)
 			}
 
@@ -94,7 +102,8 @@ func TestExportCheckResultsToGHA(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if want := earlierOutput + tc.want; string(got) != want {
+			want := fmt.Sprintf("%s%ssecurity_review=%t\n", earlierOutput, tc.want, tc.securityReview)
+			if string(got) != want {
 				t.Errorf("GITHUB_OUTPUT contains %q, want %q", got, want)
 			}
 		})
@@ -106,7 +115,7 @@ func TestExportCheckResultsToGHAOutsideGitHubActions(t *testing.T) {
 	// A relative path would be created here if anything was written.
 	t.Chdir(t.TempDir())
 
-	if err := exportCheckResultsToGHA([]error{parser.ErrMissingSecurityTxt{}}, true); err != nil {
+	if err := exportCheckResultsToGHA([]error{parser.ErrMissingSecurityTxt{}}, true, true); err != nil {
 		t.Errorf("exportCheckResultsToGHA() = %v, want no error", err)
 	}
 
